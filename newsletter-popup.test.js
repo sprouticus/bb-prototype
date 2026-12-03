@@ -2,10 +2,11 @@
    newsletter-popup.test.js  —  run: node newsletter-popup.test.js
 
    Runs the real newsletter.js in jsdom against a controlled clock and
-   a captured setInterval, so each "second" is one tick. sessionStorage
-   and localStorage are carried from one simulated page to the next to
-   cover the running total across pages. Proves the show rules, closing,
-   focus handling and the submit path. Not appearance.
+   a captured setInterval, so each "second" is one tick. Simulated tabs
+   share one localStorage that fires storage events in the other tabs,
+   as a browser does, to cover the shared visit timer, the once-per-visit
+   flag and closing across tabs. Proves the show rules, closing, focus
+   handling and the submit path. Not appearance.
    ------------------------------------------------------------------ */
 const fs = require('fs');
 const path = require('path');
@@ -19,11 +20,34 @@ function ok(name, cond, extra){
 
 const src = fs.readFileSync(path.join(__dirname, 'newsletter.js'), 'utf8');
 const DAY = 864e5;
+const MIN = 6e4;
 const clock = { t: Date.UTC(2026, 11, 3, 12) };
 
+function sharedStore(seed) {
+  const data = new Map(Object.entries(seed || {}));
+  const tabs = [];
+  const writes = [];
+  const make = w => ({
+    get length() { return data.size; },
+    key: i => [...data.keys()][i] ?? null,
+    getItem: k => data.has(k) ? data.get(k) : null,
+    setItem(k, v) {
+      const old = data.has(k) ? data.get(k) : null;
+      data.set(k, String(v));
+      writes.push(k);
+      tabs.forEach(o => { if (o !== w) o.dispatchEvent(new o.StorageEvent('storage', { key: k, oldValue: old, newValue: String(v) })); });
+    },
+    removeItem(k) {
+      const old = data.has(k) ? data.get(k) : null;
+      data.delete(k);
+      tabs.forEach(o => { if (o !== w) o.dispatchEvent(new o.StorageEvent('storage', { key: k, oldValue: old, newValue: null })); });
+    }
+  });
+  return { data, tabs, writes, attach(w) { tabs.push(w); return make(w); } };
+}
+
 function visit(file, opts = {}) {
-  const session = opts.session || {};
-  const local = opts.local || {};
+  const shared = opts.shared || sharedStore(opts.local);
   const body = (opts.banner ? '<section class="cookie-banner"' + (opts.banner === 'hidden' ? ' hidden' : '') + '></section>' : '') +
     '<button id="page-btn">Page button</button><input id="page-input" type="text"><a id="page-link" href="#">x</a>';
   const dom = new JSDOM('<!DOCTYPE html><html><head></head><body>' + body + '</body></html>', {
@@ -49,14 +73,13 @@ function visit(file, opts = {}) {
     return this.closest('[hidden]') ? [] : [{}];
   };
   if (opts.bbSubmitForm) w.bbSubmitForm = opts.bbSubmitForm;
-  Object.keys(session).forEach(k => w.sessionStorage.setItem(k, session[k]));
-  Object.keys(local).forEach(k => w.localStorage.setItem(k, local[k]));
+  Object.defineProperty(w, 'localStorage', { value: shared.attach(w), configurable: true });
   let hidden = false;
   Object.defineProperty(w.document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible' });
   w.eval(src);
   const doc = w.document;
   const p = {
-    w, doc,
+    w, doc, shared,
     pop: () => doc.querySelector('.nl-pop'),
     backdrop: () => doc.querySelector('.nl-backdrop'),
     setHidden: v => { hidden = v; },
@@ -67,11 +90,13 @@ function visit(file, opts = {}) {
       }
     },
     store() {
-      const s = {}, l = {};
-      for (let i = 0; i < w.sessionStorage.length; i++) s[w.sessionStorage.key(i)] = w.sessionStorage.getItem(w.sessionStorage.key(i));
-      for (let i = 0; i < w.localStorage.length; i++) l[w.localStorage.key(i)] = w.localStorage.getItem(w.localStorage.key(i));
-      return { session: s, local: l };
+      return { local: Object.fromEntries(shared.data) };
     },
+    visitTime() {
+      const v = JSON.parse(shared.data.get('bb-nl-visit') || 'null');
+      return v ? v.t : 0;
+    },
+    tick() { ticks.forEach(fn => fn && fn()); },
     key(name, opts) {
       const e = new w.KeyboardEvent('keydown', Object.assign({ key: name, bubbles: true, cancelable: true }, opts || {}));
       (doc.activeElement || doc.body).dispatchEvent(e);
@@ -80,6 +105,12 @@ function visit(file, opts = {}) {
   return p;
 }
 const flush = () => new Promise(r => setTimeout(r, 0));
+function together(tabs, sec) {
+  for (let i = 0; i < sec; i++) {
+    clock.t += 1000;
+    tabs.forEach(t => t.tick());
+  }
+}
 
 (async () => {
 
@@ -96,7 +127,7 @@ console.log('\n1. Timer and first show');
   ok('labelled by the headline', lbl && lbl.textContent === 'Follow the Enabler');
   ok('aria-modal on desktop', p.pop().getAttribute('aria-modal') === 'true');
   ok('focus moves to the email field on desktop', p.doc.activeElement.id === 'nl-email');
-  ok('shown flag set for the visit', p.store().session['bb-nl-shown'] === '1');
+  ok('shown flag set for the visit', JSON.parse(p.store().local['bb-nl-visit']).shown === true);
   ok('photo is decorative', p.pop().querySelector('.nl-photo img').getAttribute('alt') === '');
   ok('photo is the farm lane shot', /images\/enabler-2-0-farm-lane\.jpg$/.test(p.pop().querySelector('.nl-photo img').getAttribute('src')));
   const x = p.pop().querySelector('.nl-close');
@@ -118,7 +149,7 @@ console.log('\n2. Running total carries across pages');
   a.advance(70);
   ok('page 1: nothing at 70s', !a.pop());
   const s = a.store();
-  ok('total saved in sessionStorage', s.session['bb-nl-time'] === '70000', s.session['bb-nl-time']);
+  ok('total saved for the visit', a.visitTime() === 70000, a.visitTime());
   const b = visit('specs.html', s);
   b.advance(49);
   ok('page 2: nothing at 70+49s', !b.pop());
@@ -135,7 +166,7 @@ console.log('\n3. Only visible time counts');
   p.setHidden(true);
   p.advance(300);
   ok('hidden tab: nothing after 300s', !p.pop());
-  ok('hidden tab: no time counted', (p.store().session['bb-nl-time'] || '0') === '0');
+  ok('hidden tab: no time counted', p.visitTime() === 0);
   p.setHidden(false);
   p.advance(120);
   ok('visible again: shows after 120 visible seconds', !!p.pop());
@@ -145,7 +176,7 @@ console.log('\n3. Only visible time counts');
   p.advance(10);
   clock.t += 600000;
   p.advance(1);
-  ok('a long gap between ticks counts at most 2s', p.store().session['bb-nl-time'] === '12000', p.store().session['bb-nl-time']);
+  ok('a long gap between ticks counts at most 2s', p.visitTime() === 12000, p.visitTime());
 }
 
 console.log('\n4. Waits for the cookie banner');
@@ -153,7 +184,7 @@ console.log('\n4. Waits for the cookie banner');
   const p = visit('index.html', { banner: 'shown' });
   p.advance(300);
   ok('banner up: nothing after 300s', !p.pop());
-  ok('banner up: clock not running', (p.store().session['bb-nl-time'] || '0') === '0');
+  ok('banner up: clock not running', p.visitTime() === 0);
   p.doc.querySelector('.cookie-banner').hidden = true;
   p.advance(119);
   ok('banner closed: nothing at 119s after', !p.pop());
@@ -172,7 +203,7 @@ console.log('\n4. Waits for the cookie banner');
   b.className = 'cookie-banner';
   p.doc.body.appendChild(b);
   p.advance(200);
-  ok('banner reopened mid-count: paused', !p.pop() && p.store().session['bb-nl-time'] === '60000');
+  ok('banner reopened mid-count: paused', !p.pop() && p.visitTime() === 60000);
   b.hidden = true;
   p.advance(60);
   ok('resumes from where it paused', !!p.pop());
@@ -219,7 +250,7 @@ console.log('\n7. Never in standalone / home-screen mode');
   const p = visit('index.html', { standalone: true });
   p.advance(600);
   ok('display-mode standalone: never', !p.pop());
-  ok('display-mode standalone: no timer', !p.store().session['bb-nl-time']);
+  ok('display-mode standalone: no timer', !p.store().local['bb-nl-visit']);
   const q = visit('index.html', { iosStandalone: true });
   q.advance(600);
   ok('navigator.standalone: never', !q.pop());
@@ -296,10 +327,10 @@ console.log('\n12. Test switch');
   ok('test mode: nothing at 4s', !p.pop());
   p.advance(1);
   ok('test mode: shows at 5s', !!p.pop());
-  const q = visit('index.html', { query: '?nl-test=1', session: { 'bb-nl-shown': '1', 'bb-nl-time': '99000' },
-    local: { 'bb-nl-dismissed': String(clock.t), 'bb-nl-subscribed': '1' } });
+  const q = visit('index.html', { query: '?nl-test=1',
+    local: { 'bb-nl-visit': JSON.stringify({ t: 99000, last: clock.t, shown: true }), 'bb-nl-dismissed': String(clock.t), 'bb-nl-subscribed': '1' } });
   ok('?nl-test=1 turns test mode on', q.store().local['bb-nl-test'] === '1');
-  ok('?nl-test=1 clears the flags', !q.store().local['bb-nl-dismissed'] && !q.store().local['bb-nl-subscribed'] && !q.store().session['bb-nl-shown']);
+  ok('?nl-test=1 clears the flags', !q.store().local['bb-nl-dismissed'] && !q.store().local['bb-nl-subscribed'] && !q.store().local['bb-nl-visit']);
   q.advance(5);
   ok('?nl-test=1 shows 5s later', !!q.pop());
   const r = visit('index.html', { query: '?nl-test=0', local: { 'bb-nl-test': '1' } });
@@ -376,7 +407,94 @@ for (const [label, fn] of [['rejected request', () => Promise.reject(new Error('
   ok(label + ': popup stays open', !!p.pop());
 }
 
-console.log('\n15. Wiring');
+console.log('\n15. Tabs share one visit');
+{
+  const shared = sharedStore();
+  const a = visit('index.html', { shared });
+  const b = visit('specs.html', { shared });
+  b.setHidden(true);
+  together([a, b], 70);
+  a.setHidden(true);
+  b.setHidden(false);
+  together([a, b], 49);
+  ok('time in one tab counts toward the other', !a.pop() && !b.pop() && a.visitTime() === 119000, a.visitTime());
+  together([a, b], 1);
+  ok('second tab shows at 120s combined', !!b.pop() && !a.pop());
+  a.setHidden(false);
+  together([a, b], 300);
+  ok('first tab never shows once the second has', !a.pop());
+  const c = visit('history.html', { shared });
+  c.advance(300);
+  ok('a new tab in the same visit never shows', !c.pop());
+}
+{
+  const shared = sharedStore();
+  const a = visit('index.html', { shared });
+  const b = visit('specs.html', { shared });
+  together([a, b], 60);
+  ok('two visible tabs side by side do not count double', a.visitTime() === 60000, a.visitTime());
+  together([a, b], 60);
+  ok('...and one of them shows at 120s', !!a.pop() !== !!b.pop());
+}
+{
+  const shared = sharedStore();
+  const a = visit('index.html', { shared });
+  a.advance(100);
+  clock.t += 29 * MIN;
+  const b = visit('specs.html', { shared });
+  b.advance(19);
+  ok('back within 30 minutes: same visit, nothing yet at 119s', !b.pop());
+  b.advance(1);
+  ok('back within 30 minutes: shows at 120s combined', !!b.pop());
+}
+{
+  const shared = sharedStore();
+  const a = visit('index.html', { shared });
+  a.advance(100);
+  clock.t += 31 * MIN;
+  const b = visit('specs.html', { shared });
+  b.advance(119);
+  ok('away over 30 minutes: new visit, count restarts', !b.pop() && b.visitTime() === 119000, b.visitTime());
+  b.advance(1);
+  ok('away over 30 minutes: shows after a fresh 120s', !!b.pop());
+}
+{
+  const shared = sharedStore();
+  const a = visit('index.html', { shared });
+  a.advance(120);
+  ok('tab 1 shows', !!a.pop());
+  clock.t += 31 * MIN;
+  const b = visit('specs.html', { shared });
+  b.advance(120);
+  ok('a later visit in tab 2 shows while tab 1 still has its copy open', !!b.pop() && !!a.pop());
+  const before = shared.writes.filter(k => k === 'bb-nl-dismissed').length;
+  if (b.pop()) b.pop().querySelector('.nl-close').click();
+  ok('closing it in tab 2 closes it in tab 1', !b.pop() && !a.pop() && !a.backdrop());
+  ok('tab 1 does not write its own dismissal', shared.writes.filter(k => k === 'bb-nl-dismissed').length === before + 1);
+}
+{
+  const shared = sharedStore();
+  const a = visit('index.html', { shared });
+  a.advance(120);
+  clock.t += 31 * MIN;
+  const b = visit('specs.html', { shared, bbSubmitForm: () => Promise.resolve({ ok: true }) });
+  b.advance(120);
+  const form = b.pop() ? b.pop().querySelector('form') : b.doc.createElement('form');
+  form.dispatchEvent(new b.w.Event('submit', { cancelable: true, bubbles: true }));
+  await flush();
+  ok('signing up in tab 2 closes tab 1', !a.pop());
+  ok('tab 2 keeps its thank-you message', !!b.pop() && b.pop().querySelector('.nl-success').classList.contains('show'));
+}
+{
+  const shared = sharedStore();
+  const a = visit('index.html', { shared });
+  a.advance(60);
+  shared.attach({ dispatchEvent() {} }).setItem('bb-nl-dismissed', String(clock.t));
+  a.advance(300);
+  ok('dismissed in another tab mid-count: this tab stops', !a.pop());
+}
+
+console.log('\n16. Wiring');
 {
   const cfg = fs.readFileSync(path.join(__dirname, '_config.yml'), 'utf8');
   ok('_config.yml excludes this test', /^\s*-\s*newsletter-popup\.test\.js\s*$/m.test(cfg));
@@ -386,6 +504,7 @@ console.log('\n15. Wiring');
     if (!/src="\/?nav\.js"/.test(h) || f === '404.html') return;
     ok(f + ' loads newsletter.js once', (h.match(/src="newsletter\.js"/g) || []).length === 1);
   });
+  ok('no sessionStorage left in newsletter.js', !/sessionStorage/.test(src));
   ok('no comments in newsletter.js', !/\/\*|\/\/\s/.test(src.replace(/https?:\/\/|'[^']*'|"[^"]*"/g, '')));
 }
 

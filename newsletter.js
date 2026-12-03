@@ -3,46 +3,56 @@
   var base = script && script.src ? script.src.replace(/[^\/]*$/, '') : '';
 
   var EXCLUDED = ['pre-order', 'schedule-conversation', 'contact', 'privacy-policy', 'terms-and-conditions', '404'];
-  var K_TIME = 'bb-nl-time';
-  var K_SHOWN = 'bb-nl-shown';
+  var K_VISIT = 'bb-nl-visit';
   var K_DISMISSED = 'bb-nl-dismissed';
   var K_SUBSCRIBED = 'bb-nl-subscribed';
   var K_TEST = 'bb-nl-test';
   var DISMISS_MS = 30 * 24 * 60 * 60 * 1000;
+  var VISIT_GAP_MS = 30 * 60 * 1000;
   var ERROR_MSG = 'That did not go through. Please try again, or email info@bbengineering.us or call 505-226-5944.';
   var SUCCESS_MSG = 'Thanks. Updates are on the way.';
 
-  function get(store, k) { try { return window[store].getItem(k); } catch (e) { return null; } }
-  function set(store, k, v) { try { window[store].setItem(k, v); } catch (e) {} }
-  function del(store, k) { try { window[store].removeItem(k); } catch (e) {} }
+  function get(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
+  function set(k, v) { try { window.localStorage.setItem(k, v); } catch (e) {} }
+  function del(k) { try { window.localStorage.removeItem(k); } catch (e) {} }
 
   var testParam = /[?&]nl-test=([^&#]*)/.exec(location.search);
   if (testParam) {
     if (testParam[1] === '0') {
-      del('localStorage', K_TEST);
+      del(K_TEST);
     } else {
-      set('localStorage', K_TEST, '1');
-      del('localStorage', K_DISMISSED);
-      del('localStorage', K_SUBSCRIBED);
-      del('sessionStorage', K_TIME);
-      del('sessionStorage', K_SHOWN);
+      set(K_TEST, '1');
+      del(K_DISMISSED);
+      del(K_SUBSCRIBED);
+      del(K_VISIT);
     }
   }
 
   var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
     window.navigator.standalone === true;
   if (standalone) return;
-  if (get('localStorage', K_SUBSCRIBED)) return;
-  var dismissedAt = parseInt(get('localStorage', K_DISMISSED), 10);
-  if (dismissedAt && Date.now() - dismissedAt < DISMISS_MS) return;
-  if (get('sessionStorage', K_SHOWN)) return;
+
+  function blocked() {
+    if (get(K_SUBSCRIBED)) return true;
+    var at = parseInt(get(K_DISMISSED), 10);
+    return !!at && Date.now() - at < DISMISS_MS;
+  }
+  if (blocked()) return;
 
   var page = decodeURIComponent(location.pathname.split('/').pop() || '').replace(/\.html$/, '') || 'index';
   var excluded = EXCLUDED.indexOf(page) !== -1;
-  var threshold = get('localStorage', K_TEST) === '1' ? 5000 : 120000;
+  var threshold = get(K_TEST) === '1' ? 5000 : 120000;
 
-  var total = parseInt(get('sessionStorage', K_TIME), 10) || 0;
-  var last = Date.now();
+  function readVisit(now) {
+    var v = null;
+    try { v = JSON.parse(get(K_VISIT)); } catch (e) {}
+    if (!v || typeof v.t !== 'number' || typeof v.last !== 'number' || now - v.last > VISIT_GAP_MS) {
+      return { t: 0, last: 0, shown: false };
+    }
+    return v;
+  }
+
+  var tabLast = Date.now();
   var timer;
 
   function bannerUp() {
@@ -58,15 +68,22 @@
 
   function tick() {
     var now = Date.now();
-    if (document.visibilityState === 'visible' && !bannerUp()) {
-      total += Math.max(0, Math.min(now - last, 2000));
-      set('sessionStorage', K_TIME, String(total));
+    if (blocked()) {
+      window.clearInterval(timer);
+      timer = null;
+      return;
     }
-    last = now;
-    if (total >= threshold && !excluded && !typing()) show();
+    var v = readVisit(now);
+    if (document.visibilityState === 'visible' && !bannerUp()) {
+      v.t += Math.max(0, Math.min(now - Math.max(v.last, tabLast), 2000));
+      v.last = now;
+      set(K_VISIT, JSON.stringify(v));
+    }
+    tabLast = now;
+    if (!v.shown && v.t >= threshold && !excluded && !typing()) show(v);
   }
 
-  document.addEventListener('visibilitychange', function () { last = Date.now(); });
+  document.addEventListener('visibilitychange', function () { tabLast = Date.now(); });
   window.addEventListener('pagehide', function () { if (timer) tick(); });
   timer = window.setInterval(tick, 1000);
 
@@ -82,10 +99,11 @@
     });
   }
 
-  function show() {
+  function show(visit) {
     window.clearInterval(timer);
     timer = null;
-    set('sessionStorage', K_SHOWN, '1');
+    visit.shown = true;
+    set(K_VISIT, JSON.stringify(visit));
     formsReady = loadForms();
     formsReady.catch(function () {});
 
@@ -165,23 +183,29 @@
       }
     }
 
-    function close() {
+    function close(fromOtherTab) {
       window.clearTimeout(closeTimer);
       document.removeEventListener('keydown', onKey);
+      window.removeEventListener('storage', onStorage);
       if (mq.removeEventListener) mq.removeEventListener('change', syncModal);
       var hadFocus = pop.contains(document.activeElement);
       if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
       if (pop.parentNode) pop.parentNode.removeChild(pop);
-      set('localStorage', K_DISMISSED, String(Date.now()));
+      if (fromOtherTab !== true) set(K_DISMISSED, String(Date.now()));
       if (hadFocus && returnTo && returnTo !== document.body && document.contains(returnTo) && returnTo.focus) {
         returnTo.focus();
       }
     }
 
-    pop.querySelector('.nl-close').addEventListener('click', close);
-    pop.querySelector('.nl-nothanks').addEventListener('click', close);
-    backdrop.addEventListener('click', close);
+    function onStorage(e) {
+      if ((e.key === K_DISMISSED || e.key === K_SUBSCRIBED) && e.newValue) close(true);
+    }
+
+    pop.querySelector('.nl-close').addEventListener('click', function () { close(); });
+    pop.querySelector('.nl-nothanks').addEventListener('click', function () { close(); });
+    backdrop.addEventListener('click', function () { close(); });
     document.addEventListener('keydown', onKey);
+    window.addEventListener('storage', onStorage);
 
     function showError() {
       var box = form.querySelector('.form-error');
@@ -203,7 +227,7 @@
         .then(function () { return window.bbSubmitForm(form); })
         .then(function (data) {
           if (!data || !data.ok) throw new Error((data && data.error) || 'failed');
-          set('localStorage', K_SUBSCRIBED, '1');
+          set(K_SUBSCRIBED, '1');
           main.hidden = true;
           success.textContent = SUCCESS_MSG;
           success.classList.add('show');
